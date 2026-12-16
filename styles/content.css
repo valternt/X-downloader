@@ -87,13 +87,10 @@
 }
 
 /* Light mode support */
-.x-downloader-menu.light-theme,
-@media (prefers-color-scheme: light) {
-  .x-downloader-menu {
-    background-color: #ffffff;
-    border-color: rgba(0, 0, 0, 0.14);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
-  }
+.x-downloader-menu.light-theme {
+  background-color: #ffffff;
+  border-color: rgba(0, 0, 0, 0.14);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
 }
 
 .x-downloader-menu-header {
@@ -126,11 +123,8 @@
   box-sizing: border-box;
 }
 
-.x-downloader-menu.light-theme .x-downloader-menu-item,
-@media (prefers-color-scheme: light) {
-  .x-downloader-menu-item {
-    color: #0f1419;
-  }
+.x-downloader-menu.light-theme .x-downloader-menu-item {
+  color: #0f1419;
 }
 
 .x-downloader-menu-item:hover {
@@ -154,11 +148,8 @@
   margin: 4px 6px;
 }
 
-.x-downloader-menu.light-theme .x-downloader-menu-divider,
-@media (prefers-color-scheme: light) {
-  .x-downloader-menu-divider {
-    background-color: rgba(0, 0, 0, 0.08);
-  }
+.x-downloader-menu.light-theme .x-downloader-menu-divider {
+  background-color: rgba(0, 0, 0, 0.08);
 }
 
 /* Floating Video Player Overlay Pill */
@@ -202,7 +193,8 @@
   box-shadow: 0 4px 12px rgba(29, 155, 240, 0.4);
 }
 
-.x-downloader-video-pill svg {
+.x-downloader-video-pill svg,
+.x-downloader-810-btn svg {
   width: 14px;
   height: 14px;
   fill: currentColor;

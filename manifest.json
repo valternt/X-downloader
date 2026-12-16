@@ -19,6 +19,7 @@
   },
   "permissions": [
     "downloads",
+    "scripting",
     "storage",
     "tabs"
   ],

@@ -4,8 +4,42 @@
  * Ephemeral Manifest V3 compliant (persists state in chrome.storage.local).
  */
 
+// Register MAIN-world interceptor via scripting API (required for Safari, which ignores manifest world:"MAIN")
+async function ensureMainWorldInterceptor() {
+  if (!chrome.scripting || typeof chrome.scripting.registerContentScripts !== 'function') return;
+  try {
+    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: ['x-downloader-main-interceptor'] });
+    if (existing && existing.length > 0) return;
+    await chrome.scripting.registerContentScripts([{
+      id: 'x-downloader-main-interceptor',
+      matches: ['https://x.com/*', 'https://twitter.com/*'],
+      js: ['scripts/interceptor.js'],
+      runAt: 'document_start',
+      world: 'MAIN'
+    }]);
+  } catch (err) {
+    // Already registered or unsupported
+  }
+}
+
+async function injectInterceptorIntoTab(tabId, url) {
+  if (!tabId || !url) return;
+  if (!url.startsWith('https://x.com/') && !url.startsWith('https://twitter.com/')) return;
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['scripts/interceptor.js'],
+      world: 'MAIN'
+    });
+  } catch (err) {
+    // Tab might not be ready or permitted yet
+  }
+}
+
 // Set initial defaults on install
 chrome.runtime.onInstalled.addListener(async () => {
+  await ensureMainWorldInterceptor();
   const current = await chrome.storage.local.get(['autoDownloadBest', 'filenameFormat']);
   if (current.autoDownloadBest === undefined) {
     await chrome.storage.local.set({
@@ -14,6 +48,15 @@ chrome.runtime.onInstalled.addListener(async () => {
     });
   }
 });
+
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureMainWorldInterceptor();
+  });
+}
+
+// Also ensure registration whenever the service worker wakes up
+ensureMainWorldInterceptor();
 
 // Update extension icon badge for active tab
 async function updateBadge(tabId, count) {
@@ -35,10 +78,13 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   await chrome.storage.local.remove(`tab_media_${tabId}`);
 });
 
-// Reset badge and storage on navigation
+// Reset badge and storage on navigation, and ensure MAIN-world interceptor is active
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading') {
     await updateBadge(tabId, 0);
+    await injectInterceptorIntoTab(tabId, changeInfo.url || tab?.url);
+  } else if (changeInfo.status === 'complete') {
+    await injectInterceptorIntoTab(tabId, tab?.url);
   }
 });
 
@@ -54,6 +100,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
 
+    // Safari Web Extensions do not support chrome.downloads; signal caller to use Blob download
+    if (!chrome.downloads || typeof chrome.downloads.download !== 'function') {
+      sendResponse({ success: false, fallback: 'blob', error: 'downloads API unavailable' });
+      return false;
+    }
+
     chrome.downloads.download({
       url: url,
       filename: filename || 'x_video.mp4',
@@ -62,7 +114,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }, (downloadId) => {
       if (chrome.runtime.lastError) {
         console.error('Download error:', chrome.runtime.lastError);
-        sendResponse({ success: false, error: chrome.runtime.lastError.message });
+        sendResponse({ success: false, fallback: 'blob', error: chrome.runtime.lastError.message });
       } else {
         sendResponse({ success: true, downloadId });
       }

@@ -7,6 +7,15 @@
 (function () {
   'use strict';
 
+  // Must run in the page's MAIN world. If Safari ignored manifest world:"MAIN" and ran this in
+  // the ISOLATED world, exit immediately so the scripting-API MAIN world instance handles everything.
+  if (
+    (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id) ||
+    (typeof browser !== 'undefined' && browser.runtime && browser.runtime.id)
+  ) {
+    return;
+  }
+
   // Prevent duplicate execution
   if (window.__X_DOWNLOADER_INTERCEPTOR_INITIALIZED__) return;
   window.__X_DOWNLOADER_INTERCEPTOR_INITIALIZED__ = true;
@@ -314,9 +323,65 @@
     return originalSend.apply(this, args);
   };
 
+  // Extract video variants directly from X.com's in-memory React Fiber tree (zero network calls)
+  function extractFromReactFiber(tweetId) {
+    try {
+      const articles = document.querySelectorAll('article[data-testid="tweet"], article[role="article"]');
+      for (const article of articles) {
+        const links = article.querySelectorAll('a[href*="/status/"]');
+        let matchesTweet = false;
+        for (const link of links) {
+          if ((link.getAttribute('href') || '').includes(`/status/${tweetId}`)) {
+            matchesTweet = true;
+            break;
+          }
+        }
+        if (!matchesTweet && !window.location.pathname.includes(`/status/${tweetId}`)) continue;
+
+        const fiberKey = Object.keys(article).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+        if (!fiberKey) continue;
+
+        let fiber = article[fiberKey];
+        let depth = 0;
+        const visited = new Set();
+        while (fiber && depth < 40) {
+          const props = fiber.memoizedProps;
+          if (props && typeof props === 'object' && !visited.has(props)) {
+            visited.add(props);
+            const candidates = [props.tweet, props.focalTweet, props.data, props.entry, props.item, props.retweetedStatus, props.quotedStatus];
+            for (const c of candidates) {
+              if (c && typeof c === 'object') {
+                const found = parseDataForVideos(c);
+                if (found.length > 0) {
+                  broadcastCapturedVideos(found);
+                  if (capturedTweets.has(tweetId)) return capturedTweets.get(tweetId);
+                  return found[0];
+                }
+              }
+            }
+          }
+          fiber = fiber.return;
+          depth++;
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
   // --- Listen for on-demand fetch requests from content script ---
   window.addEventListener('message', async (event) => {
     if (!event.data || event.source !== window) return;
+
+    if (event.data.type === 'X_DOWNLOADER_SYNC_ALL') {
+      if (capturedTweets.size > 0) {
+        window.postMessage({
+          type: 'X_DOWNLOADER_MEDIA_CAPTURED',
+          items: Array.from(capturedTweets.values()),
+          allTweets: Array.from(capturedTweets.entries())
+        }, '*');
+      }
+      return;
+    }
 
     if (event.data.type === 'X_DOWNLOADER_GET_TWEET_MEDIA') {
       const { tweetId, requestId } = event.data;
@@ -329,6 +394,18 @@
           requestId,
           tweetId,
           data: capturedTweets.get(tweetId)
+        }, '*');
+        return;
+      }
+
+      // 2. Extract directly from X.com's in-memory React Fiber (works for already-loaded & NSFW tweets!)
+      const fiberResult = extractFromReactFiber(tweetId);
+      if (fiberResult) {
+        window.postMessage({
+          type: 'X_DOWNLOADER_TWEET_MEDIA_RESPONSE',
+          requestId,
+          tweetId,
+          data: fiberResult
         }, '*');
         return;
       }

@@ -174,11 +174,49 @@ document.addEventListener('DOMContentLoaded', async () => {
       action: 'DOWNLOAD_MEDIA',
       url: url,
       filename: filename
-    }, (res) => {
+    }, async (res) => {
       if (res && res.success) {
         showToast('다운로드가 시작되었습니다!');
-      } else {
-        showToast('다운로드 요청 완료');
+        return;
+      }
+
+      // Safari fallback: delegate blob download to active tab, or run directly in popup
+      if (activeTab?.id) {
+        try {
+          const delegated = await new Promise((resolve) => {
+            chrome.tabs.sendMessage(activeTab.id, {
+              action: 'DOWNLOAD_BLOB_IN_TAB',
+              url: url,
+              filename: filename
+            }, (r) => {
+              if (chrome.runtime.lastError) resolve(false);
+              else resolve(Boolean(r && r.success));
+            });
+          });
+          if (delegated) {
+            showToast('다운로드가 시작되었습니다!');
+            return;
+          }
+        } catch (e) {}
+      }
+
+      try {
+        showToast('동영상 데이터를 불러오는 중...');
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = await response.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        showToast('다운로드가 시작되었습니다!');
+      } catch (err) {
+        chrome.tabs.create({ url: url });
+        showToast('새 탭에서 영상을 열었습니다');
       }
     });
   }

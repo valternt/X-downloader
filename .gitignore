@@ -16,3 +16,8 @@ __pycache__/
 .idea/
 *.swp
 *~
+
+# Xcode / Safari build artifacts
+safari-extension/build/
+**/xcuserdata/
+**/DerivedData/

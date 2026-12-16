@@ -21,28 +21,29 @@
 
   // Toast Notification System
   let activeToast = null;
+  let activeToastTimer = null;
   function showToast(message, type = 'info', duration = 3000) {
-    if (activeToast) {
-      activeToast.remove();
-      activeToast = null;
+    if (activeToastTimer) {
+      clearTimeout(activeToastTimer);
+      activeToastTimer = null;
     }
-    const toast = document.createElement('div');
-    toast.className = `x-downloader-toast ${type}`;
-    toast.textContent = message;
-    document.body.appendChild(toast);
-    activeToast = toast;
+    if (!activeToast || !activeToast.isConnected) {
+      activeToast = document.createElement('div');
+      document.body.appendChild(activeToast);
+    }
+    activeToast.className = `x-downloader-toast ${type} show`;
+    activeToast.textContent = message;
 
-    requestAnimationFrame(() => {
-      toast.classList.add('show');
-    });
-
-    setTimeout(() => {
-      toast.classList.remove('show');
-      setTimeout(() => {
-        if (toast.parentNode) toast.remove();
-        if (activeToast === toast) activeToast = null;
-      }, 250);
-    }, duration);
+    if (duration > 0) {
+      const toastRef = activeToast;
+      activeToastTimer = setTimeout(() => {
+        toastRef.classList.remove('show');
+        setTimeout(() => {
+          if (toastRef.parentNode) toastRef.remove();
+          if (activeToast === toastRef) activeToast = null;
+        }, 250);
+      }, duration);
+    }
   }
 
   // Sanitize filename for safe saving on all operating systems
@@ -69,7 +70,58 @@
     return sanitizeFilename(`${baseName}_${quality}.mp4`);
   }
 
-  // Trigger Download via Chrome Background Service Worker
+  // Safari-compatible Blob download with streaming progress
+  async function downloadViaBlob(url, filename) {
+    showToast(`다운로드 준비 중: ${filename}`, 'info', 0);
+    try {
+      const response = await fetch(url, { mode: 'cors' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+      let blob;
+      const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
+
+      if (response.body && contentLength > 0 && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let received = 0;
+        let lastPct = -1;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          const pct = Math.min(99, Math.round((received / contentLength) * 100));
+          if (pct !== lastPct && (pct % 5 === 0 || pct === 99)) {
+            lastPct = pct;
+            showToast(`다운로드 중... ${pct}%`, 'info', 0);
+          }
+        }
+        blob = new Blob(chunks, { type: response.headers.get('content-type') || 'video/mp4' });
+      } else {
+        showToast('동영상 데이터를 불러오는 중...', 'info', 0);
+        blob = await response.blob();
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      showToast(`다운로드 완료: ${filename}`, 'success', 3000);
+    } catch (err) {
+      console.warn('Blob download fallback failed, opening direct URL:', err);
+      window.open(url, '_blank', 'noopener');
+      showToast('새 탭에서 영상을 열었습니다 (Cmd+S로 저장)', 'info', 4000);
+    }
+  }
+
+  // Trigger Download via Background Service Worker (Chrome) or Blob (Safari)
   async function triggerDownload(url, filename, tweetId) {
     showToast(`다운로드 시작: ${filename}`, 'info', 2500);
 
@@ -80,27 +132,12 @@
         filename: filename,
         tweetId: tweetId
       }, (response) => {
-        if (chrome.runtime.lastError || (response && !response.success)) {
-          console.warn('Direct download message fallback:', chrome.runtime.lastError);
-          // Fallback: create temporary download link
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = filename;
-          a.target = '_blank';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+        if (chrome.runtime.lastError || !response || !response.success) {
+          downloadViaBlob(url, filename);
         }
       });
     } catch (e) {
-      // Direct anchor click fallback
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.target = '_blank';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      downloadViaBlob(url, filename);
     }
   }
 
@@ -364,7 +401,8 @@
     // Check if the article contains a video or animated gif
     const hasVideo = article.querySelector('video') ||
                      article.querySelector('[data-testid="videoPlayer"]') ||
-                     article.querySelector('[data-testid="videoComponent"]');
+                     article.querySelector('[data-testid="videoComponent"]') ||
+                     article.querySelector('[data-testid="playButton"]');
 
     const tweetId = extractTweetId(article);
     const hasCachedMedia = tweetId && tweetMediaMap.has(tweetId);
@@ -517,6 +555,11 @@
       sendResponse({ videos: Array.from(tweetMediaMap.values()) });
       return false;
     }
+    if (message.action === 'DOWNLOAD_BLOB_IN_TAB' && message.url) {
+      downloadViaBlob(message.url, message.filename || 'x_video.mp4');
+      sendResponse({ success: true });
+      return false;
+    }
   });
 
   // --- 810video.com (PeerTube) Integration ---
@@ -667,6 +710,7 @@
     });
 
     scanPage();
+    window.postMessage({ type: 'X_DOWNLOADER_SYNC_ALL' }, '*');
     window.addEventListener('popstate', () => setTimeout(scanPage, 500));
   }
 })();
