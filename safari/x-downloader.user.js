@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X & 810video 동영상 다운로더 (Safari)
 // @namespace    https://github.com/valternt/X-downloader
-// @version      1.3.1
-// @description  x.com(트위터) 및 810video.com(PeerTube)의 고화질 동영상 및 GIF를 Safari에서 간편하고 안전하게 다운로드합니다. (100% 로컬 오픈소스)
+// @version      2.0.0
+// @description  x.com(트위터) 및 810video.com(PeerTube)의 고화질 동영상 및 GIF를 Safari에서 간편하고 안전하게 다운로드합니다. (100% 로컬 오픈소스, 로그인/성인 트윗 지원)
 // @author       valternt
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -15,7 +15,6 @@
 // @connect      twitter.com
 // @connect      cdn.syndication.twimg.com
 // @connect      video.twimg.com
-// @connect      abs.twimg.com
 // @connect      810video.com
 // @connect      *
 // ==/UserScript==
@@ -31,15 +30,36 @@
   const isTwitter = window.location.hostname.includes('x.com') || window.location.hostname.includes('twitter.com');
 
   const BEARER_TOKEN = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+  const TWEET_RESULT_BY_REST_ID_ENDPOINT = '2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId';
+  const TWEET_RESULT_FEATURES = {
+    creator_subscriptions_tweet_preview_api_enabled: true,
+    tweetypie_unmention_optimization_enabled: true,
+    responsive_web_edit_tweet_api_enabled: true,
+    graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+    view_counts_everywhere_api_enabled: true,
+    longform_notetweets_consumption_enabled: true,
+    responsive_web_twitter_article_tweet_consumption_enabled: false,
+    tweet_awards_web_tipping_enabled: false,
+    freedom_of_speech_not_reach_fetch_enabled: true,
+    standardized_nudges_misinfo: true,
+    tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+    longform_notetweets_rich_text_read_enabled: true,
+    longform_notetweets_inline_media_enabled: true,
+    responsive_web_graphql_exclude_directive_enabled: true,
+    verified_phone_label_enabled: false,
+    responsive_web_media_download_video_enabled: false,
+    responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+    responsive_web_graphql_timeline_navigation_enabled: true,
+    responsive_web_enhance_cards_enabled: false
+  };
+  const TWEET_RESULT_FIELD_TOGGLES = {
+    withArticleRichContentState: false
+  };
+
   const tweetMediaMap = new Map();
-
-  // Cached live GraphQL info observed from X.com
   let liveTweetDetailUrl = null;
-  let liveGraphQLFeatures = null;
-  let liveGraphQLFieldToggles = null;
-  let cachedQueryIds = null; // { TweetResultByRestId, TweetDetail }
 
-  // Cross-manager GM_xmlhttpRequest wrapper (supports Safari Userscripts & Tampermonkey)
+  // Optional GM_xmlhttpRequest wrapper (fallback only; primary flow uses same-origin/CORS fetch)
   const gmXhr = (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function')
     ? GM.xmlHttpRequest.bind(GM)
     : (typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null);
@@ -53,43 +73,17 @@
     return ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
   }
 
-  // Observe all resource URLs (avoids Safari's 250-entry PerformanceResourceTiming buffer cap)
-  function inspectResourceUrl(name) {
-    if (!name || !name.includes('/i/api/graphql/')) return;
+  // Observe live TweetDetail URL as a secondary fallback
+  if (isTwitter && typeof PerformanceObserver !== 'undefined') {
     try {
-      if (name.includes('/TweetDetail')) {
-        liveTweetDetailUrl = name;
-      }
-      const u = new URL(name, window.location.origin);
-      const features = u.searchParams.get('features');
-      if (features && (!liveGraphQLFeatures || features.length > liveGraphQLFeatures.length)) {
-        liveGraphQLFeatures = features;
-      }
-      const fieldToggles = u.searchParams.get('fieldToggles');
-      if (fieldToggles && !liveGraphQLFieldToggles) {
-        liveGraphQLFieldToggles = fieldToggles;
-      }
-    } catch (e) {}
-  }
-
-  if (isTwitter) {
-    try {
-      const existing = performance.getEntriesByType('resource');
-      for (let i = 0; i < existing.length; i++) {
-        inspectResourceUrl(existing[i].name);
-      }
-    } catch (e) {}
-
-    try {
-      if (typeof PerformanceObserver !== 'undefined') {
-        const perfObserver = new PerformanceObserver((list) => {
-          const entries = list.getEntries();
-          for (let i = 0; i < entries.length; i++) {
-            inspectResourceUrl(entries[i].name);
+      const perfObserver = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.name && entry.name.includes('/TweetDetail')) {
+            liveTweetDetailUrl = entry.name;
           }
-        });
-        perfObserver.observe({ type: 'resource', buffered: true });
-      }
+        }
+      });
+      perfObserver.observe({ type: 'resource', buffered: true });
     } catch (e) {}
   }
 
@@ -130,7 +124,6 @@
       label = 'MP4 비디오';
     }
 
-    // Estimate sort key when bitrate is absent (e.g. syndication video.variants)
     let sortScore = variant.bitrate || 0;
     if (!sortScore && dimMatch) {
       sortScore = parseInt(dimMatch[1], 10) * parseInt(dimMatch[2], 10);
@@ -238,7 +231,16 @@
       if (Array.isArray(node.media)) {
         processMediaList(node.media, tweetId, author, text);
       }
-      // Syndication API top-level `video.variants` format ({ type, src })
+      // Handle unified_card JSON strings embedded in card binding_values
+      if (node.key === 'unified_card' && typeof node.value?.string_value === 'string') {
+        try {
+          const parsedCard = JSON.parse(node.value.string_value);
+          if (parsedCard?.media_entities && typeof parsedCard.media_entities === 'object') {
+            processMediaList(Object.values(parsedCard.media_entities), tweetId, author, text);
+          }
+        } catch (e) {}
+      }
+      // Syndication API top-level video.variants format
       if (node.video && Array.isArray(node.video.variants) && tweetId) {
         const mp4Variants = node.video.variants
           .filter(v => v && (v.type === 'video/mp4' || v.content_type === 'video/mp4') && (v.src || v.url))
@@ -276,105 +278,21 @@
     return discovered;
   }
 
-  function fetchTextCrossOrigin(url) {
-    return new Promise((resolve) => {
-      if (gmXhr) {
-        try {
-          gmXhr({
-            method: 'GET',
-            url: url,
-            onload: (res) => {
-              if (res.status >= 200 && res.status < 300 && res.responseText) {
-                resolve(res.responseText);
-              } else {
-                resolve(null);
-              }
-            },
-            onerror: () => resolve(null),
-            ontimeout: () => resolve(null)
-          });
-          return;
-        } catch (e) {}
-      }
-
-      fetch(url, { mode: 'cors' })
-        .then(r => (r.ok ? r.text() : null))
-        .then(resolve)
-        .catch(() => resolve(null));
-    });
-  }
-
-  // Extract live GraphQL queryIds from X.com's own loaded main.*.js bundle
-  async function discoverGraphQLQueryIds() {
-    if (cachedQueryIds) return cachedQueryIds;
-
-    const scripts = Array.from(document.querySelectorAll('script[src*="client-web/main."], script[src*="client-web-legacy/main."]'));
-    for (const s of scripts) {
-      const text = await fetchTextCrossOrigin(s.src);
-      if (!text) continue;
-
-      const ids = {};
-      const mResult = text.match(/queryId:"([A-Za-z0-9_-]+)",operationName:"TweetResultByRestId"/);
-      const mDetail = text.match(/queryId:"([A-Za-z0-9_-]+)",operationName:"TweetDetail"/);
-      if (mResult) ids.TweetResultByRestId = mResult[1];
-      if (mDetail) ids.TweetDetail = mDetail[1];
-
-      if (ids.TweetResultByRestId || ids.TweetDetail) {
-        cachedQueryIds = ids;
-        return cachedQueryIds;
-      }
-    }
-    return {};
-  }
-
-  function getDefaultGraphQLFeatures() {
-    return JSON.stringify({
-      creator_subscriptions_tweet_preview_api_enabled: true,
-      premium_content_api_read_enabled: false,
-      communities_web_enable_tweet_community_results_fetch: true,
-      c9s_tweet_anatomy_moderator_badge_enabled: true,
-      responsive_web_grok_analyze_button_fetch_trends_enabled: false,
-      responsive_web_grok_analyze_post_followups_enabled: false,
-      responsive_web_jetfuel_frame: false,
-      responsive_web_grok_share_attachment_enabled: true,
-      articles_preview_enabled: true,
-      responsive_web_edit_tweet_api_enabled: true,
-      graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
-      view_counts_everywhere_api_enabled: true,
-      longform_notetweets_consumption_enabled: true,
-      responsive_web_twitter_article_tweet_consumption_enabled: true,
-      tweet_awards_web_tipping_enabled: false,
-      responsive_web_grok_show_grok_translated_post: false,
-      responsive_web_grok_analysis_button_from_backend: false,
-      creator_subscriptions_quote_tweet_preview_enabled: false,
-      freedom_of_speech_not_reach_fetch_enabled: true,
-      standardized_nudges_misinfo: true,
-      tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
-      rweb_video_timestamps_enabled: true,
-      longform_notetweets_rich_text_read_enabled: true,
-      longform_notetweets_inline_media_enabled: true,
-      responsive_web_grok_image_annotation_enabled: true,
-      responsive_web_enhance_cards_enabled: false,
-      responsive_web_graphql_exclude_directive_enabled: true,
-      verified_phone_label_enabled: false,
-      responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
-      responsive_web_graphql_timeline_navigation_enabled: true,
-      responsive_web_media_download_video_enabled: false
-    });
-  }
-
-  async function callXGraphQL(url, tweetId) {
+  async function callAuthenticatedGraphQL(url, tweetId) {
     const csrf = getCsrfToken();
-    if (!csrf) return null;
+    const headers = {
+      'authorization': BEARER_TOKEN,
+      'x-twitter-active-user': 'yes',
+      'x-twitter-client-language': 'en'
+    };
+    if (csrf) {
+      headers['x-csrf-token'] = csrf;
+      headers['x-twitter-auth-type'] = 'OAuth2Session';
+    }
 
     try {
       const res = await fetch(url, {
-        headers: {
-          'authorization': BEARER_TOKEN,
-          'x-csrf-token': csrf,
-          'x-twitter-active-user': 'yes',
-          'x-twitter-auth-type': 'OAuth2Session'
-        },
+        headers: headers,
         credentials: 'include'
       });
 
@@ -388,96 +306,85 @@
       for (const v of videos) {
         if (v && v.tweetId) tweetMediaMap.set(v.tweetId, v);
       }
-      return tweetMediaMap.get(tweetId) || videos[0] || null;
+      const matched = tweetMediaMap.get(tweetId) || videos[0] || null;
+      if (matched) tweetMediaMap.set(tweetId, matched);
+      return matched;
     } catch (e) {
-      console.warn('[X-Downloader] GraphQL error:', e);
+      console.warn('[X-Downloader] GraphQL fetch error:', e);
       return null;
     }
   }
 
-  // Strategy 1: Live observed TweetDetail URL template
+  // Strategy 1 (Primary): Verified same-origin TweetResultByRestId GraphQL (works for ALL tweets incl. NSFW/protected!)
+  async function fetchViaTweetResultByRestId(tweetId) {
+    const variables = {
+      tweetId: String(tweetId),
+      withCommunity: false,
+      includePromotedContent: false,
+      withVoice: false
+    };
+    const params = new URLSearchParams({
+      variables: JSON.stringify(variables),
+      features: JSON.stringify(TWEET_RESULT_FEATURES),
+      fieldToggles: JSON.stringify(TWEET_RESULT_FIELD_TOGGLES)
+    });
+    const url = `${window.location.origin}/i/api/graphql/${TWEET_RESULT_BY_REST_ID_ENDPOINT}?${params.toString()}`;
+    return await callAuthenticatedGraphQL(url, tweetId);
+  }
+
+  // Strategy 2: Live observed TweetDetail URL template
   async function fetchViaObservedTweetDetail(tweetId) {
     if (!liveTweetDetailUrl) return null;
     try {
       const urlObj = new URL(liveTweetDetailUrl, window.location.origin);
       const variables = JSON.parse(urlObj.searchParams.get('variables') || '{}');
-      variables.focalTweetId = tweetId;
+      variables.focalTweetId = String(tweetId);
       urlObj.searchParams.set('variables', JSON.stringify(variables));
-      return await callXGraphQL(urlObj.toString(), tweetId);
+      return await callAuthenticatedGraphQL(urlObj.toString(), tweetId);
     } catch (e) {
       return null;
     }
   }
 
-  // Strategy 2: Same-origin GraphQL using live queryId from X.com's main.*.js bundle
-  async function fetchViaBundleGraphQL(tweetId) {
-    const ids = await discoverGraphQLQueryIds();
-    const features = liveGraphQLFeatures || getDefaultGraphQLFeatures();
+  // Strategy 3: Official Twitter Syndication API (public tweets fallback)
+  function fetchViaSyndication(tweetId) {
+    return new Promise((resolve) => {
+      const token = computeSyndicationToken(tweetId);
+      const url = `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(tweetId)}&lang=en&token=${encodeURIComponent(token)}`;
 
-    if (ids.TweetResultByRestId) {
-      const variables = JSON.stringify({
-        tweetId: tweetId,
-        withCommunity: false,
-        includePromotedContent: false,
-        withVoice: false
-      });
-      const url = `${window.location.origin}/i/api/graphql/${ids.TweetResultByRestId}/TweetResultByRestId?variables=${encodeURIComponent(variables)}&features=${encodeURIComponent(features)}`;
-      const res = await callXGraphQL(url, tweetId);
-      if (res && res.variants && res.variants.length > 0) return res;
-    }
+      const handleText = (text) => {
+        try {
+          const data = JSON.parse(text);
+          const videos = parseDataForVideos(data);
+          for (const v of videos) {
+            if (v && v.tweetId) tweetMediaMap.set(v.tweetId, v);
+          }
+          const matched = tweetMediaMap.get(tweetId) || videos[0] || null;
+          if (matched) tweetMediaMap.set(tweetId, matched);
+          resolve(matched);
+        } catch (e) {
+          resolve(null);
+        }
+      };
 
-    if (ids.TweetDetail) {
-      const variables = JSON.stringify({
-        focalTweetId: tweetId,
-        with_rux_injections: false,
-        rankingMode: 'Relevance',
-        includePromotedContent: true,
-        withCommunity: true,
-        withQuickPromoteEligibilityTweetFields: true,
-        withBirdwatchNotes: true,
-        withVoice: true
-      });
-      let url = `${window.location.origin}/i/api/graphql/${ids.TweetDetail}/TweetDetail?variables=${encodeURIComponent(variables)}&features=${encodeURIComponent(features)}`;
-      if (liveGraphQLFieldToggles) {
-        url += `&fieldToggles=${encodeURIComponent(liveGraphQLFieldToggles)}`;
+      if (gmXhr) {
+        try {
+          gmXhr({
+            method: 'GET',
+            url: url,
+            onload: (res) => (res.status >= 200 && res.status < 300 && res.responseText ? handleText(res.responseText) : resolve(null)),
+            onerror: () => resolve(null),
+            ontimeout: () => resolve(null)
+          });
+          return;
+        } catch (e) {}
       }
-      const res = await callXGraphQL(url, tweetId);
-      if (res && res.variants && res.variants.length > 0) return res;
-    }
 
-    return null;
-  }
-
-  // Strategy 2.5: X.com internal v2 conversation & v1.1 statuses/show (authenticated, no GraphQL queryId)
-  async function fetchViaInternalRest(tweetId) {
-    const urls = [
-      `${window.location.origin}/i/api/2/timeline/conversation/${encodeURIComponent(tweetId)}.json?tweet_mode=extended&include_ext_media_color=true`,
-      `${window.location.origin}/i/api/1.1/statuses/show.json?id=${encodeURIComponent(tweetId)}&include_entities=true&tweet_mode=extended`
-    ];
-    for (const url of urls) {
-      const res = await callXGraphQL(url, tweetId);
-      if (res && res.variants && res.variants.length > 0) return res;
-    }
-    return null;
-  }
-
-  // Strategy 3: Official Twitter Syndication API (public tweets)
-  async function fetchViaSyndication(tweetId) {
-    const token = computeSyndicationToken(tweetId);
-    const url = `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(tweetId)}&lang=en&token=${encodeURIComponent(token)}`;
-    const text = await fetchTextCrossOrigin(url);
-    if (!text) return null;
-
-    try {
-      const data = JSON.parse(text);
-      const videos = parseDataForVideos(data);
-      for (const v of videos) {
-        if (v && v.tweetId) tweetMediaMap.set(v.tweetId, v);
-      }
-      return tweetMediaMap.get(tweetId) || videos[0] || null;
-    } catch (e) {
-      return null;
-    }
+      fetch(url)
+        .then(r => (r.ok ? r.text() : null))
+        .then(t => (t ? handleText(t) : resolve(null)))
+        .catch(() => resolve(null));
+    });
   }
 
   // Strategy 4: Direct <video src="https://video.twimg.com/..."> (e.g. X animated GIFs)
@@ -504,23 +411,19 @@
     if (!tweetId) return null;
     if (tweetMediaMap.has(tweetId)) return tweetMediaMap.get(tweetId);
 
-    // 1. Live observed TweetDetail
-    let result = await fetchViaObservedTweetDetail(tweetId);
+    // 1. Primary: Verified same-origin TweetResultByRestId GraphQL (authenticated, no x-client-transaction-id needed)
+    let result = await fetchViaTweetResultByRestId(tweetId);
     if (result && result.variants && result.variants.length > 0) return result;
 
-    // 2. Same-origin GraphQL via live queryId from X.com's bundle
-    result = await fetchViaBundleGraphQL(tweetId);
+    // 2. Fallback: Live observed TweetDetail
+    result = await fetchViaObservedTweetDetail(tweetId);
     if (result && result.variants && result.variants.length > 0) return result;
 
-    // 2.5. X.com internal REST endpoints (conversation / statuses/show)
-    result = await fetchViaInternalRest(tweetId);
-    if (result && result.variants && result.variants.length > 0) return result;
-
-    // 3. Official Twitter Syndication API
+    // 3. Fallback: Official Syndication API
     result = await fetchViaSyndication(tweetId);
     if (result && result.variants && result.variants.length > 0) return result;
 
-    // 4. Direct <video src> (for GIFs / progressive MP4s)
+    // 4. Fallback: Direct <video src> (GIFs)
     result = extractDirectVideoFromDom(article, tweetId);
     if (result && result.variants && result.variants.length > 0) return result;
 
@@ -860,6 +763,39 @@
       showToast(`다운로드 완료: ${filename}`, 'success', 3000);
     }
 
+    async function downloadBlobViaFetch(url, filename) {
+      const response = await fetch(url, { mode: 'cors' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+      let blob;
+      const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
+
+      if (response.body && contentLength > 0 && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let received = 0;
+        let lastPct = -1;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          const pct = Math.min(99, Math.round((received / contentLength) * 100));
+          if (pct !== lastPct && (pct % 5 === 0 || pct === 99)) {
+            lastPct = pct;
+            showToast(`다운로드 중... ${pct}%`, 'info', 0);
+          }
+        }
+        blob = new Blob(chunks, { type: response.headers.get('content-type') || 'video/mp4' });
+      } else {
+        showToast('동영상 데이터를 불러오는 중...', 'info', 0);
+        blob = await response.blob();
+      }
+
+      saveBlobToDisk(blob, filename);
+    }
+
     function downloadBlobViaGmXhr(url, filename) {
       return new Promise((resolve, reject) => {
         if (!gmXhr) {
@@ -897,25 +833,22 @@
     async function triggerDownload(url, filename) {
       showToast(`다운로드 준비 중: ${filename}`, 'info', 0);
 
-      // 1. Prefer GM.xmlHttpRequest (bypasses CORS cleanly in Safari Userscripts)
+      // 1. Primary: CORS fetch() (works with x.com-only permission because video.twimg.com sends ACAO: https://x.com)
+      try {
+        await downloadBlobViaFetch(url, filename);
+        return;
+      } catch (err) {
+        console.warn('[X-Downloader] CORS fetch failed, trying GM_xmlhttpRequest:', err);
+      }
+
+      // 2. Fallback: GM.xmlHttpRequest (for CDNs without CORS headers)
       if (gmXhr) {
         try {
           await downloadBlobViaGmXhr(url, filename);
           return;
         } catch (err) {
-          console.warn('[X-Downloader] GM_xmlhttpRequest download failed, trying fetch:', err);
+          console.warn('[X-Downloader] GM_xmlhttpRequest failed, opening direct URL:', err);
         }
-      }
-
-      // 2. Fallback to standard fetch()
-      try {
-        const response = await fetch(url, { mode: 'cors' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const blob = await response.blob();
-        saveBlobToDisk(blob, filename);
-        return;
-      } catch (err) {
-        console.warn('[X-Downloader] Fetch download failed, opening direct URL:', err);
       }
 
       // 3. Last resort: open direct MP4 in new tab
@@ -1074,32 +1007,44 @@
 
     // --- X / Twitter DOM Integration ---
     function extractTweetId(article) {
-      const statusLinks = article.querySelectorAll('a[href*="/status/"]');
-      for (const link of statusLinks) {
-        const href = link.getAttribute('href') || '';
-        const match = href.match(/\/status\/(\d+)/);
-        if (match) return match[1];
+      // If called on document.body (e.g. fullscreen lightbox /status/<id>/video/1), prefer URL path first
+      if (!article || article === document.body) {
+        const pathMatch = window.location.pathname.match(/\/status\/(\d+)/);
+        if (pathMatch) return pathMatch[1];
       }
+
+      if (article) {
+        const statusLinks = article.querySelectorAll('a[href*="/status/"]');
+        for (const link of statusLinks) {
+          const href = link.getAttribute('href') || '';
+          const match = href.match(/\/status\/(\d+)/);
+          if (match) return match[1];
+        }
+      }
+
       const pathMatch = window.location.pathname.match(/\/status\/(\d+)/);
       return pathMatch ? pathMatch[1] : null;
     }
 
     function extractUsername(article) {
-      const userLink = article.querySelector('div[data-testid="User-Name"] a[href^="/"]');
-      if (userLink) {
-        const href = userLink.getAttribute('href') || '';
-        return href.replace(/^\//, '').split('/')[0];
+      if (article && article !== document.body) {
+        const userLink = article.querySelector('div[data-testid="User-Name"] a[href^="/"]');
+        if (userLink) {
+          const href = userLink.getAttribute('href') || '';
+          return href.replace(/^\//, '').split('/')[0];
+        }
+        const statusLink = article.querySelector('a[href*="/status/"]');
+        if (statusLink) {
+          const match = (statusLink.getAttribute('href') || '').match(/\/([^/]+)\/status\//);
+          if (match) return match[1];
+        }
       }
-      const statusLink = article.querySelector('a[href*="/status/"]');
-      if (statusLink) {
-        const match = (statusLink.getAttribute('href') || '').match(/\/([^/]+)\/status\//);
-        if (match) return match[1];
-      }
-      return '';
+      const pathUser = window.location.pathname.match(/^\/([^/]+)\/status\//);
+      return pathUser ? pathUser[1] : '';
     }
 
-    async function handleDownloadClick(btn, article) {
-      const tweetId = extractTweetId(article);
+    async function handleDownloadClick(btn, article, explicitTweetId = null) {
+      const tweetId = explicitTweetId || extractTweetId(article);
       if (!tweetId) {
         showToast('트윗 ID를 식별할 수 없습니다.', 'error');
         return;
@@ -1115,7 +1060,7 @@
       }
 
       if (!mediaData || !mediaData.variants || mediaData.variants.length === 0) {
-        showToast('동영상 정보를 가져오지 못했습니다. 페이지를 새로고침 후 다시 시도해 보세요.', 'error', 3500);
+        showToast('동영상 정보를 가져오지 못했습니다. 로그인 상태를 확인해 주세요.', 'error', 3500);
         return;
       }
 
@@ -1195,9 +1140,9 @@
 
         const tweetId = window.location.pathname.match(/\/status\/(\d+)/)?.[1];
         if (tweetId) {
-          handleDownloadClick(pill, document.body);
+          handleDownloadClick(pill, document.body, tweetId);
         } else {
-          showToast('동영상 다운로드 메뉴를 여는 중...', 'info');
+          showToast('트윗 ID를 찾을 수 없습니다.', 'error');
         }
       });
 
